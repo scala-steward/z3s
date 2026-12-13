@@ -1,97 +1,247 @@
-# 仕様: `z3s props show` / `z3s props apply`
+# 仕様: `z3s props show` / `z3s props plan` / `z3s props apply`
 
-状態: 検討中（2026-11-27 時点の合意事項をまとめたもの）。実装はまだない。
+状態: 2026-12-14 の時点で、この仕様はまだ実装されていない。
 
-このファイルは、ヘッダに記録したプロパティを表示・適用する機能の仕様をまとめたものである。別のセッションで改めて検討するため、合意した内容、その根拠、実機で確かめた事実、未決の点を分けて書く。
+この文書は、*バックアップ*のヘッダに記録したプロパティを表示し、*復元先 dataset* 及び*復元先スナップショット*のプロパティと比較し、それらに設定する機能の仕様を定める。
 
 ## 背景
 
-- PR #24 で、バックアップのヘッダに次のキーを追加した（`src/main/scala/dev/capslock/z3s/model.scala` の `Header`）。
-  - `zfsVersion`: 送信したホストの `zfs version` の出力（`userland` と、あれば `kernel`）。
-  - `properties`: 送信時の dataset のプロパティのうち、source が local か received のもの。名前から `{value, source}` への map。
-  - `snapshotProperties`: 送るスナップショットの、同じ範囲のプロパティ。
-- 取得には `zfs get -H -p -o property,value,source -s local,received all <name>` を使う。値はスナップショットを作った時点ではなく、送信した時点のもの。
-- z3s は `zfs send -p` を使わない。プロパティはヘッダにだけあり、ストリームには入らない。そのため、今の `restore` は受信した dataset にプロパティを設定しない。
-  - `-p` を使わない理由の一つ: OpenZFS は、ネイティブ暗号化された dataset を `-p` 付きで送るとき、`-w` か `-U` を要求する（`lib/libzfs/libzfs_sendrecv.c` の `send_iterate_fs()`）。z3s の plain mode では送れなくなる。
-- ヘッダは平文で、age で暗号化してもプロパティの値は読める（README に明記済み）。
+PR #24 以降、z3s は*バックアップ*のヘッダにプロパティを記録している。しかし、z3s には、記録したプロパティを復元した dataset に設定する手段がない。この機能は、その手段を提供する。
 
-## 合意したこと
+z3s がヘッダに記録しているキーを、次の表に示す（`src/main/scala/dev/capslock/z3s/model.scala` の `Header`）。
 
-### コマンド
-
-- `z3s props show <snapshot>`: 指定したスナップショットのバックアップのヘッダに記録された `zfsVersion`、`properties`、`snapshotProperties` を表示する。
-- `z3s props apply <snapshot> --target <dataset>`: 記録された値を、ローカルの dataset `--target` とその中のスナップショットに `zfs set` で設定する。
-- `<snapshot>` は S3 にあるバックアップのスナップショットで、`restore` の引数と同じ指定のしかたにする。ローカルのスナップショットではない。
-- `show` は記録された値を表示するだけにする。ローカルの値との比較は `apply --dry-run` に任せる。
-
-### どの値を使うか
-
-- dataset のプロパティは、指定したスナップショットのオブジェクトの `properties` を使う（連鎖の最後のもの）。
-- スナップショットのプロパティは、連鎖の中のそれぞれのオブジェクトの `snapshotProperties` を、それぞれのスナップショットに設定する。`--target` にそのスナップショットがなければ飛ばす。
-
-### 適用のしかた
-
-- **原則: 効果が dataset の中で完結するプロパティだけを適用する。** この原則は README にも書く。
-- 記録した値の source が received でも local でも、復元先には local として設定する（`zfs set`）。
-- 今の値が記録と同じなら設定しない。たとえば zvol の `volsize` は記録されるが、受信すると同じ大きさになるので何もしない。
-- 今の値が記録と違えば上書きする。ただし、元の値を必ず標準出力に残す（後述の JSON Lines）。
-- 復元先にだけあって記録にないプロパティには触らない（継承に戻したりはしない）。
-- 1つの `zfs set` が失敗しても残りを続ける。最後に失敗したものを一覧にし、終了コード 1 で終わる。復元先のプールの空きが足りない、復元先の ZFS が古くてそのプロパティを知らない、などの場合がある。
-
-### 既定で除外するプロパティ
-
-次のどちらかに当てはまるものを、既定では適用しない。
-
-- 値が元のマシンの環境を指している（パス、ネットワーク、名前空間、セキュリティのラベル）。
-- 設定した瞬間に dataset の外まで影響する（マウント、ネットワークへの公開）。
-
-| プロパティ | 理由 |
+| キー | 内容 |
 | --- | --- |
-| `mountpoint` | 元のマシンの絶対パス。同じマシンに restore すると、元の dataset と同じ場所にマウントしようとしてぶつかったり、既存のディレクトリを隠したりする |
-| `sharenfs`、`sharesmb` | 設定した時点でネットワークに公開される。元のマシン向けの公開先の設定のまま公開され、同じマシンでは共有の名前もぶつかる |
-| `keylocation` | 元のマシンの鍵ファイルのパス。raw で受信すると `prompt` になる（実機で確認）。違うパスを設定しても鍵を読み込めない |
-| `zoned` | Linux で dataset を名前空間に任せるためのもの。元のマシンの構成に依存し、`on` にするとホストからマウントできなくなる |
-| `context`、`fscontext`、`defcontext`、`rootcontext` | SELinux のラベル。元のマシンのセキュリティの設定に依存する |
+| `zfsVersion` | 送信したホストで `zfs version` が出力した値。z3s は、この値を `userland` 及び `kernel` の2つのキーからなる JSON オブジェクトとして記録している。`kernel` は ZFS のカーネルモジュールのバージョンであり、z3s は、カーネルモジュールが読み込まれている場合にのみ `kernel` を記録する。 |
+| `properties` | 送信した dataset のプロパティのうち、source が local 又は received のもの。z3s は、これらのプロパティを、プロパティ名から `{"value": <値>, "source": <source>}` という JSON オブジェクトへの map として記録している。 |
+| `snapshotProperties` | 送信したスナップショットのプロパティのうち、source が local 又は received のもの。z3s は、これらのプロパティを `properties` と同じ形式の map として記録している。 |
 
-除外しないものと、その理由:
+この機能の設計は、ヘッダに関する z3s の次の挙動を前提とする。
 
-| プロパティ | 理由 |
+- z3s は、これらの値を `zfs get -H -p -o property,value,source -s local,received all <name>` で取得している。z3s が値を取得する時点は、スナップショットを作った時点ではなく、スナップショットを送信する時点である。
+- z3s は `zfs send` に `-p` を付けていない。そのため、z3s が送信するストリームはプロパティを含んでおらず、`restore` も受信した dataset にヘッダのプロパティを設定していない。
+- z3s が `-p` を付けていない理由の一つは、次のとおりである。
+  - OpenZFS が、ネイティブ暗号化された dataset を `-p` 付きで送信する場合に `-w` 又は `-U` を要求し（`lib/libzfs/libzfs_sendrecv.c` の `send_iterate_fs()`）、どちらも使わない plain mode では、z3s がその dataset を送信できなくなるため。
+- z3s はヘッダを暗号化していない。そのため、age によるストリームの暗号化の有無にかかわらず、オブジェクトを読める者は誰でもプロパティの値を読める。README はこのことを明記している。
+- z3s は、インデックスの各エントリ（`IndexEntry`）にヘッダのすべてのキーを複製している。そのため、z3s は S3 から*バックアップ*のオブジェクトを取得しなくても、インデックスからヘッダを読める。
+
+## 用語
+
+この文書で使う用語を次の表に定義する。
+
+| 用語 | 意味 |
 | --- | --- |
-| `canmount` | 除外すると、元が `noauto` や `off` の dataset が復元先で自動でマウントされるようになる。適用したほうが意図しないマウントを防げる |
-| `quota`、`reservation`、`refquota`、`refreservation`、`volsize` | 容量の設定で、dataset の中で完結する。空きが足りなければ `zfs set` が失敗し、失敗として報告する |
-| `compression`、`recordsize`、`atime`、`readonly` など | dataset の中で完結する。適用するのが本来の目的 |
-| ユーザープロパティ（`com.sun:auto-snapshot` など） | ほかのツールが読み、復元先でも自動スナップショットなどが動き出す可能性はある。ただしユーザーが意図して付けたものなので既定では適用し、`--exclude` で外せるようにする |
+| リモート | *バックアップ*を保存している S3 のバケット。 |
+| ローカル | z3s を実行し、`restore` がストリームを受信するマシン。 |
+| バックアップ | *リモート*にある1つのオブジェクト。*バックアップ*は、1つのヘッダと1つのストリームからなる。 |
+| バックアップチェーン | 指定したスナップショットを復元するのに必要なすべての*バックアップ*を、送信した順序で並べたもの。先頭は full の*バックアップ*であり、末尾は指定したスナップショットの*バックアップ*である。`Planner.restoreChain` は、インデックスから*バックアップチェーン*を組み立てている。 |
+| 送信元マシン | *バックアップ*を送信したマシン。 |
+| 復元先 dataset | `--target` で指定する*ローカル*の dataset。`--recursive` を指定した場合は、その dataset の子孫も含む。 |
+| 復元先スナップショット | *復元先 dataset* のスナップショット。 |
+| 記録値 | ヘッダの `properties` 又は `snapshotProperties` にある、1つのプロパティの値及び source。 |
+| 現在値 | `props plan` 又は `props apply` が比較を行う時点で、*復元先 dataset* 又は*復元先スナップショット*について `zfs get` が返す、1つのプロパティの値及び source。 |
+| 除外対象プロパティ | `props apply` が*記録値*を設定しないプロパティ。既定の*除外対象プロパティ*は、「除外対象プロパティ及び設定対象プロパティ」の節で定める。 |
+| 設定対象プロパティ | *除外対象プロパティ*以外のプロパティ。`props apply` は、*設定対象プロパティ*の*現在値*が*記録値*と異なる場合に、*記録値*を設定する。 |
 
-`--include` と `--exclude` で、除外の一覧を変えられるようにする。
+## コマンド
 
-### 出力（JSON Lines）
+`props show`、`props plan` 及び `props apply` の書式を次に示す。
 
-- `props apply` の標準出力には、1行に1つのプロパティを JSON で書く。人が読むメッセージや警告はすべて標準エラー出力に出す。標準出力をそのまま保存して、後から機械で読めるようにするため。
-- 各行は `zfs set` を実行する前に書く。途中で失敗しても、それまでの元の値は残る。
-- 形の案:
+```
+z3s props show  <SNAPSHOT> --bucket B --dataset D [--json] [--refresh] [--recursive]
+z3s props plan  <SNAPSHOT> --bucket B --dataset D [--target T] [--json]
+                [--include P]... [--exclude P]... [--refresh] [--recursive]
+z3s props apply <SNAPSHOT> --bucket B --dataset D [--target T] [--json] [--state-dir DIR]
+                [--include P]... [--exclude P]... [--refresh] [--recursive]
+```
 
-  ```json
-  {"action":"set","dataset":"pool/r","property":"compression","old":{"value":"on","source":"default"},"new":{"value":"zstd","recordedSource":"local"},"backup":{"key":"backups/tank/data@daily-3","createdAt":"2026-11-25T00:00:00Z"}}
-  {"action":"same","dataset":"pool/r","property":"atime","old":{"value":"off","source":"local"},"new":{"value":"off","recordedSource":"local"},"backup":{...}}
-  {"action":"exclude","dataset":"pool/r","property":"mountpoint","old":{"value":"/pool/r","source":"default"},"new":{"value":"/srv/data","recordedSource":"local"},"backup":{...}}
-  {"action":"failed","dataset":"pool/r","property":"quota","old":{...},"new":{...},"backup":{...},"error":"<zfs set のエラー>"}
-  ```
+`props show`、`props plan` 及び `props apply` に共通する引数及び動作を、次のとおり定める。
 
-  - `action` は `set`、`same`、`exclude`、`failed`。`--dry-run` のときは `set` の代わりに `would-set` を書く。
-  - スナップショットのプロパティは、`dataset` に `pool/r@daily-2` のようにスナップショット名を書く。
-- 元の値の source も残すのは、元に戻すコマンドが source で変わるため。
+- `<SNAPSHOT>` は、*リモート*にある*バックアップ*のスナップショットの名前（`@` より後ろの部分）である。指定の形式は `restore` の `<SNAPSHOT>` と同じである。
+- `--target` を省略した場合、z3s は、`restore` と同じく `--dataset` の dataset を*復元先 dataset* とする。
+- z3s はインデックスからヘッダを読む（`restore` と同じく `loadOrCreateIndex` を使う）。`--refresh` を指定した場合、z3s は `status --refresh` と同じく、先に reindex を実行する。
+- `restore` は*記録値*を設定しない。この機能は、利用者が `restore` で復元した後に `props plan` で変更の内容を確かめ、`props apply` で*記録値*を設定する、という使い方を想定している。
 
-  | 元の source | 元に戻すコマンド |
-  | --- | --- |
-  | `local` | `zfs set prop=元の値` |
-  | `default`、または親からの継承 | `zfs inherit prop` |
-  | `received` | `zfs inherit -S prop` |
+## `props show`
 
-  将来、この出力から元に戻す `z3s props revert <file>` を足せる。今回は作らない。
+`props show` は、指定したスナップショットの*バックアップ*1つについて、ヘッダの `zfsVersion`、`properties` 及び `snapshotProperties` を表示する。`props show` は、*バックアップチェーン*のほかの*バックアップ*を表示しない。
 
-### バックアップ時の `keylocation` の警告
+- `props show` は、*記録値*と*現在値*を比較しない。この比較は `props plan` が行う。
+- `props show` は、既定では人が読むための表を出力する。`--json` を指定した場合、`props show` はヘッダの3つのキーをそのまま JSON で出力する。この扱いは `status --json` と同じである。
+- `--recursive` を指定した場合の動作は、「`--recursive`」の節で定める。
 
-記録したプロパティに `keylocation` があり（暗号化のルートの場合）、値が `prompt` でなければ、バックアップのときに次のような警告を出す。
+## `props plan` 及び `props apply`
+
+`props plan` は、*記録値*と*現在値*を比較し、`props apply` が行う変更を出力する。
+
+`props apply` は、`props plan` と同じ比較を行ったうえで、`zfs set` で*記録値*を*復元先 dataset* 及び*復元先スナップショット*に設定する。`props show`、`props plan` 及び `props apply` のうち、*復元先 dataset* 及び*復元先スナップショット*を変更するのは `props apply` のみである。
+
+`props apply` は、効果が dataset の内部に限られるプロパティのみを設定する。この方針を README にも記載する。
+
+### 設定する記録値
+
+z3s は、*復元先 dataset* 及び*復元先スナップショット*のプロパティが、次の*記録値*となるよう設定する。
+
+- *復元先 dataset*: *バックアップチェーン*の末尾の*バックアップ*（指定したスナップショットの*バックアップ*）の `properties` にある*記録値*
+- *復元先スナップショット*: 名前の `@` より後ろの部分が同じスナップショットの*バックアップ*の、`snapshotProperties` にある*記録値*
+
+*バックアップチェーン*の*バックアップ*に対応する*復元先スナップショット*が存在しない場合、z3s はその*バックアップ*の*記録値*を設定せず、警告を標準エラー出力する。
+
+### 現在値の取得
+
+z3s は、*復元先 dataset* 及び各*復元先スナップショット*について `zfs get -H -p -o property,value,source all <name>` を1回ずつ実行し、*現在値*を取得する。z3s は*記録値*も `-p` を付けて取得しているため、*記録値*と*現在値*を文字列として比較できる。
+
+### 分類
+
+z3s は、*記録値*が存在する各プロパティについて次の表の条件を上の行から順に調べ、最初に当てはまった行の分類を、そのプロパティの分類とする。
+
+| 分類 | 条件 | `props apply` の動作 |
+| --- | --- | --- |
+| `exclude` | プロパティが*除外対象プロパティ*である。 | `zfs set` を実行しない。 |
+| `same` | *現在値*の値が*記録値*の値と等しい。source は比較しない。 | `zfs set` を実行しない。 |
+| `set` | 上のどちらの条件にも当てはまらない。 | `zfs set` で*記録値*の値を設定する。 |
+
+- `props apply` が `zfs set` で設定したプロパティの source は、*記録値*の source にかかわらず local である。`zfs set` が、設定したプロパティの source を local にするためである。
+- `zfs get` は、*ローカル*の OpenZFS が実装していないプロパティについて、*現在値*を返さない。z3s は、そのようなプロパティを `set` に分類する。その結果、`props apply` がそのようなプロパティに対して実行する `zfs set` は失敗する。
+- z3s は、`zfs recv` が受信と同時に*記録値*と同じ値を設定したプロパティを、`same` に分類する。
+  - 例: zvol の `volsize` は、`zfs recv` が受信と同時に設定する。
+
+### 記録値が存在しないプロパティ
+
+*復元先 dataset* 及び*復元先スナップショット*のプロパティのうち、*記録値*が存在しないものについては、`props apply` は `zfs set` 及び `zfs inherit` のいずれも実行しない。
+
+### 失敗と終了コード
+
+`props plan` 及び `props apply` が失敗した場合の動作及び終了コードを、次のとおり定める。
+
+- ある `zfs set` が失敗しても、`props apply` は残りのプロパティの処理を続ける。`props apply` は、すべてのプロパティを処理した後、設定に失敗したプロパティの一覧を標準エラー出力し、終了コード 1 で終了する。
+- ある*復元先 dataset* 又は*復元先スナップショット*について `zfs get` が失敗した場合、z3s は、その dataset 又はスナップショットのプロパティを比較せず、`zfs get` のエラーを標準エラー出力する。z3s は残りの dataset 及びスナップショットの処理を続け、終了コード 1 で終了する。z3s は、*復元先 dataset* が存在しない場合も、このとおり扱う。
+- `props apply` は、`zfs get` 及び `zfs set` がすべて成功した場合、終了コード 0 で終了する。
+- `props plan` は、`zfs get` がすべて成功した場合、終了コード 0 で終了する。`props plan` が `zfs set` を実行せず、設定に失敗するプロパティが生じないためである。
+- *リモート*又はインデックスの読み込みに失敗した場合、どちらのコマンドも README の定める終了コードで終了する。
+
+## 除外対象プロパティ及び設定対象プロパティ
+
+次の基準のどちらかに当てはまるプロパティを、既定の*除外対象プロパティ*とする。
+
+- 基準1: プロパティの値が、*送信元マシン*の環境（パス、ネットワーク、名前空間、セキュリティのラベル）を指している。
+- 基準2: プロパティの値を設定した時点で、その効果が dataset の外（マウント、ネットワークへの公開、プールの空き容量）に及ぶ。
+
+判断が分かれやすいプロパティについて、既定の扱い及びその理由を次の表に示す。z3s は、この表にないプロパティを、既定で*設定対象プロパティ*として扱う。
+
+| プロパティ | 既定の扱い | 理由 |
+| --- | --- | --- |
+| `mountpoint` | 除外対象とする。 | 値が*送信元マシン*の絶対パスであり、基準1に当てはまるため。 |
+| `sharenfs`、`sharesmb` | 除外対象とする。 | 値を設定した時点で dataset がネットワークに公開されるので基準2に当てはまり、値が*送信元マシン*向けの公開先を指すので基準1にも当てはまるため。 |
+| `keylocation` | 除外対象とする。 | 値が*送信元マシン*の鍵ファイルのパスであり、基準1に当てはまるため。 |
+| `zoned` | 除外対象とする。 | 値が*送信元マシン*の名前空間の構成を前提にしており、基準1に当てはまるため。 |
+| `context`、`fscontext`、`defcontext`、`rootcontext` | 除外対象とする。 | 値が*送信元マシン*の SELinux のラベルであり、基準1に当てはまるため。 |
+| `reservation`、`refreservation` | 除外対象とする。 | 値を設定した時点で ZFS がプールの空き容量を予約し、同じプールのほかの dataset が使える容量を減らすので、基準2に当てはまるため。 |
+| `canmount` | 除外対象とする。 | 値 `off` を設定した時点で ZFS がマウントしている dataset をアンマウントするので、基準2に当てはまるため（「`zfs set canmount` とマウントの状態」を参照）。 |
+| `quota`、`refquota` | 設定対象とする。 | 値が dataset 自身の容量の上限を表し、*送信元マシン*の環境を指さず、効果も dataset の内部に限られるので、どちらの基準にも当てはまらないため。 |
+| ユーザープロパティ（`com.sun:auto-snapshot` など） | 設定対象とする。 | z3s が値の意味を解釈せず、基準に当てはまるかどうかを判断できないので、ユーザーが意図して付けた値をそのまま設定するため。 |
+
+`--exclude P` は P を*除外対象プロパティ*とし、`--include P` は P を*設定対象プロパティ*とする。どちらのオプションも繰り返し指定できる。同じプロパティが `--include` 及び `--exclude` の両方にある場合、z3s は使い方の誤りとして終了コード 2 で終了する。
+
+## 出力
+
+### 標準出力と標準エラー出力
+
+`props plan` 及び `props apply` は、出力先を次のとおり使い分ける。
+
+- `props plan` 及び `props apply` は、プロパティごとの結果を標準出力する。
+- 結果の形式は、既定では人が読むための表とする。
+- `--json` を指定した場合、結果の形式は JSON Lines とする。
+- どちらの形式でも、1行が1つのプロパティの結果を表す。
+- `props plan` 及び `props apply` は、警告、進み具合、設定に失敗したプロパティの一覧などのメッセージを標準エラー出力する。そのため、`--json` を指定した場合、`props plan` 及び `props apply` は JSON Lines のみを標準出力する。
+
+### `props apply` のログファイル
+
+`props apply` は、処理の結果をログファイルに記録する。ログファイルの扱いを次のとおり定める。
+
+- `props apply` は、`--json` の有無にかかわらず、JSON Lines の形式の結果をログファイルに出力する。
+- `props apply` は、処理を始める時点で、ログファイルのパスを標準エラー出力する。
+- ログファイルのパスは、`<state-dir>/props-apply/<開始時刻>-<識別子>.jsonl` とする（例: `20261129T123456Z-k3f9q.jsonl`）。
+  - `<開始時刻>` は、処理を始めた時刻を ISO 8601 の基本形式の UTC で表した文字列である。
+  - `<識別子>` は、英小文字及び数字からなる5文字のランダムな文字列である。識別子を英小文字及び数字に限るのは、大文字と小文字を区別しないファイルシステムでも、識別子が異なればパスも異なるようにするためである。
+- `props apply` は、ログファイルを排他的に作成する。同じパスのファイルが既に存在する場合、`props apply` は識別子を生成し直す。
+- `<state-dir>` は、`backup` と同じく、次の順序で決める。
+  1. `--state-dir` の値
+  2. 環境変数 `Z3S_STATE_DIR` の値
+  3. `$XDG_STATE_HOME/z3s`
+  4. `~/.local/state/z3s`（`XDG_STATE_HOME` が未設定の場合）
+- `set` に分類したプロパティについては、`props apply` は `zfs set` を実行する前に、`set` の行をログファイルに出力するとともに標準出力する。そのため、`zfs set` の途中でプロセスが止まった場合も、利用者はログファイルから変更前の*現在値*を読める。
+- `zfs set` が失敗した場合、`props apply` は、同じプロパティについて `failed` の行を続けて出力する。
+
+### JSON Lines の形式
+
+1行は、1つの*復元先 dataset* 又は*復元先スナップショット*の、1つのプロパティの結果を表す。例を次に示す。
+
+```json
+{"action":"set","dataset":"pool/r","property":"compression","old":{"value":"on","source":"default"},"recorded":{"value":"zstd","source":"local"},"backup":{"key":"backups/tank/data@daily-3","createdAt":"2026-11-25T00:00:00Z"}}
+{"action":"failed","dataset":"pool/r","property":"compression","old":{...},"recorded":{...},"backup":{...},"error":"<zfs set の標準エラー出力>"}
+{"action":"same","dataset":"pool/r","property":"atime","old":{"value":"off","source":"local"},"recorded":{"value":"off","source":"local"},"backup":{...}}
+{"action":"exclude","dataset":"pool/r","property":"mountpoint","old":{"value":"/pool/r","source":"default"},"recorded":{"value":"/srv/data","source":"local"},"backup":{...}}
+```
+
+各フィールドの意味を次の表に示す。
+
+| フィールド | 意味 |
+| --- | --- |
+| `action` | プロパティの結果。値は、`set`、`same`、`exclude`（「分類」の節の分類）又は `failed`（`zfs set` が失敗したこと）のいずれかである。`props plan` の出力は、`failed` の行を含まない。 |
+| `dataset` | *復元先 dataset* 又は*復元先スナップショット*の名前。z3s は、スナップショットの名前を `pool/r@daily-2` の形で出力する。 |
+| `property` | プロパティの名前。 |
+| `old` | 比較した時点の*現在値*（`value` 及び `source`）。*ローカル*の OpenZFS がプロパティを実装していない場合、z3s はこのフィールドを出力しない。 |
+| `recorded` | *記録値*（`value` 及び `source`）。 |
+| `backup` | *記録値*を読んだ*バックアップ*の `key`（`IndexEntry.key`）及び `createdAt`。 |
+| `error` | `zfs set` が標準エラー出力した内容。z3s は、このフィールドを `failed` の行にのみ出力する。 |
+
+### 変更を元に戻す方法
+
+z3s は、`old` に `value` のほか `source` も出力する。変更を元に戻すコマンドが `old.source` によって変わるためである。利用者は、ログファイルの `set` の行の `old.source` に応じて、次の表のコマンドで変更を元に戻せる。
+
+| `old.source` | 元に戻すコマンド |
+| --- | --- |
+| `local` | `zfs set prop=<old.value>` |
+| `default` 又は親からの継承 | `zfs inherit prop` |
+| `received` | `zfs inherit -S prop` |
+
+`set` の行の後に同じプロパティの `failed` の行がある場合、利用者がそのプロパティを元に戻す必要はない。そのプロパティの値が変わっていないためである。
+
+この仕様は、ログファイルから変更を元に戻すコマンド（`z3s props revert <file>`）を定めない。
+
+## `--recursive`
+
+`--recursive` を指定した場合の動作を、次のとおり定める。
+
+- `props show`、`props plan` 及び `props apply` は、`restore --recursive` と同じ範囲の dataset を処理する。z3s は、`--dataset` の dataset 及びその子孫のうち*リモート*に*バックアップ*が存在するものを、親から子の順に処理する。z3s は、各 dataset の*記録値*を、`--target` の下の同じ相対パスにある*復元先 dataset* に設定する。
+- `<SNAPSHOT>` の*バックアップ*が存在しない dataset については、z3s は何も処理せず、警告を標準エラー出力する。
+- z3s が親から子の順に処理する理由は、次のとおりである。
+  - 子のヘッダが親から継承した値を含んでおらず、親の*記録値*を先に設定しなければ、子が継承する値が送信した時点の値と一致しないため。
+- ある dataset で `zfs set` が失敗しても、`props apply` はその dataset の子孫を処理する。子のプロパティの設定が、親の設定の成否に依存しないためである。
+- `props plan` 及び `props apply` は、すべての dataset の結果を1つの出力及び1つのログファイルにまとめる。各行の `dataset` は、その行の*復元先 dataset* 又は*復元先スナップショット*を表す。
+- `props show` は、dataset ごとに `<SNAPSHOT>` の*バックアップ*1つを表示する。表の形式では、`props show` は dataset ごとに見出しを付ける。`--json` を指定した場合、`props show` は dataset の名前から表示内容への map を出力する。
+
+## 記録値が存在しない古いバックアップ
+
+PR #24 より前の z3s が作成したヘッダは、`properties` 及び `snapshotProperties` のキーを含まない。z3s は、このような*バックアップ*を次のとおり扱う。
+
+- *バックアップチェーン*の末尾の*バックアップ*のヘッダが `properties` のキーを含まない場合、z3s は*復元先 dataset* の*記録値*を設定せず、警告を標準エラー出力する。
+- ある*バックアップ*のヘッダが `snapshotProperties` のキーを含まない場合、z3s はその*バックアップ*に対応する*復元先スナップショット*の*記録値*を設定せず、警告を標準エラー出力する。
+- キーの値が空の map であることは、送信した時点で記録すべきプロパティがなかったことを表す。この場合、z3s は何も設定せず、警告も出力しない。
+- いずれの場合も、z3s は終了コードを変えない。
+
+## 既知の制限
+
+この機能には、次の制限がある。
+
+- z3s は、`--dataset` の dataset より上の dataset から継承した値を記録していない。z3s が `-s local,received` で値を取得しているためである。たとえば、`tank` の `compression` が local の `lz4` であり、`tank/data` がその値を継承している場合、*復元先 dataset* は `compression` の値を*復元先 dataset* の親から継承する。記録する範囲を広げるかどうかは、別に検討する。
+- *記録値*は、スナップショットを作った時点ではなく、送信した時点の値である。
+- `refreservation` は既定の*除外対象プロパティ*である。そのため、既定では、z3s が復元した zvol は容量を予約しない（sparse な）zvol のままである。利用者は、`--include refreservation` を指定すれば、送信した時点の予約を設定できる。
+
+## バックアップ時の `keylocation` の警告
+
+*記録値*が `keylocation` を含み（暗号化のルートの場合）、その値が `prompt` でない場合、`backup` は次のような警告を標準エラー出力する。`keylocation` は既定の*除外対象プロパティ*である。そのため、利用者が*復元先 dataset* の `keylocation` を設定する必要がある。
 
 ```
 warning: tank/secret has keylocation=file:///etc/zfs/keys/secret; z3s does not restore it.
@@ -100,48 +250,62 @@ warning: tank/secret has keylocation=file:///etc/zfs/keys/secret; z3s does not r
 
 ## 実機で確かめた事実
 
-VM（Ubuntu 24.04、OpenZFS 2.2.2）で、ファイルを使った使い捨てのプールに対して確かめた。
+VM（Ubuntu 24.04、OpenZFS 2.2.2）上で、ファイルを vdev にした使い捨てのプールを使って、次の事実を確かめた。
 
 ### 作成時にしか設定できないプロパティ
 
-`casesensitivity=insensitive`、`normalization=formD`、`utf8only=on` で作った dataset と、`volblocksize=64K` の zvol で試した。
+`casesensitivity=insensitive`、`normalization=formD` 及び `utf8only=on` で作った dataset 並びに `volblocksize=64K` の zvol を使って、次の事実を確かめた。
 
-- `zfs get` の source はどれも `-` で、`-s local,received` では記録されない。
-- `-p` なしの full のストリームを受信すると、どれも元の値で作られる。
-- `zfs recv -o casesensitivity=...` や `-o volblocksize=...` は `invalid property` で受信に失敗する。
+- これらのプロパティについて `zfs get` が返す source は、どれも `-` である。そのため、`-s local,received` で値を取得している z3s は、これらのプロパティを記録していない。
+- `-p` を付けずに送信した full のストリームを受信すると、ZFS はどのプロパティも元の値にして dataset を作る。
+- `zfs recv` に `-o casesensitivity=...` 又は `-o volblocksize=...` を付けると、`zfs recv` は `invalid property` で失敗する。
 
-したがって、これらは z3s が扱わなくてよい。ZFS の既定と違うときに承認を求める仕組みも要らない。
+したがって、z3s はこれらのプロパティを扱う必要がない。
 
 ### ネイティブ暗号化の raw のストリーム（`zfs send -w`、`-p` なし）
 
-| プロパティ | 受信した直後 | 記録されるか |
+raw のストリームを受信した直後のプロパティの値と、z3s がそのプロパティを記録しているかどうかを、次の表に示す。
+
+| プロパティ | 受信した直後の値 | z3s が記録しているか |
 | --- | --- | --- |
-| `encryption`、`keyformat`、`pbkdf2iters` | 元の値のまま | されない（source は `-`） |
-| `keylocation` | `prompt`（local） | される（元のマシンのパス） |
-| `compression` | `on`（default）。記録した値は戻らない | される |
-| ユーザープロパティ | なし | される |
+| `encryption`、`keyformat`、`pbkdf2iters` | 元の値と同じである。 | 記録していない。source が `-` である。 |
+| `keylocation` | `prompt` である（source は local）。 | 記録している。*記録値*は*送信元マシン*のパスを指す。 |
+| `compression` | `on` である（source は default）。元の値には戻らない。 | 記録している。 |
+| ユーザープロパティ | 存在しない。 | 記録している。 |
 
-- 受信後の `zfs set` で `keylocation`、`compression`、ユーザープロパティを設定でき、`keylocation` を直せば `load-key` もできる。
-- raw のストリームでも、受信時に `-o keylocation=... -o compression=...` を付ければ設定できる。
-- `-o encryption=...` は `encryption property 'encryption' cannot be set or excluded for raw streams.` で失敗する。
+受信した後にこれらのプロパティを設定できるかどうかについて、次の事実を確かめた。
 
-結論: 記録されるプロパティは、どれも受信した後の `zfs set` で設定できる。
+- 受信した後、`zfs set` で `keylocation`、`compression` 及びユーザープロパティを設定できる。`keylocation` を正しいパスに設定すれば、`zfs load-key` も成功する。
+- raw のストリームでも、`zfs recv` に `-o keylocation=... -o compression=...` を付ければ、受信と同時にそれらを設定できる。
+- `zfs recv` に `-o encryption=...` を付けると、`zfs recv` は `encryption property 'encryption' cannot be set or excluded for raw streams.` で失敗する。
 
-## 未決の点
+以上から、z3s が記録しているプロパティは、どれも受信した後に `zfs set` で設定できる。
 
-- `restore` から呼ぶオプション（仮に `--apply-properties`）を設けるか、既定で無効にするか。前の検討では「既定で無効」を勧めた。
-- `props show` の出力の形（表、`--json`）。
-- ヘッダをインデックスから読むか、オブジェクトの先頭から読み直すか。`status` と同じく、普段はインデックスから読み、`--refresh` でオブジェクトから読み直す案。
-- `--recursive` の扱いの細部。`restore --recursive` と同じ木の扱いにする案。
-- `properties` のキーがない古いオブジェクトの扱い（警告を出して飛ばす案）と、キーはあるが空の場合との区別。
-- JSON Lines の各フィールドの名前と、`backup` に入れる情報の範囲。
-- 自宅サーバの OpenZFS のバージョンは未確認。VM の 2.2.2 と違う場合、上の事実が変わる可能性がわずかにある。
+### `zfs set canmount` とマウントの状態
+
+`zfs set canmount=...` を実行する前後で、dataset の `mounted` の値を比べた。結果を次の表に示す。
+
+| 変更 | 実行する前の `mounted` | 実行した後の `mounted` |
+| --- | --- | --- |
+| `on` → `off` | `yes` | `no` |
+| `noauto` → `off` | `yes` | `no` |
+| `on` → `noauto` | `yes` | `yes` |
+| `noauto` → `on` | `yes` | `yes` |
+| `off` → `on` | `no` | `no` |
+| `noauto` → `on` | `no` | `no` |
+| `off` → `noauto` | `no` | `no` |
+
+- `zfs set canmount=...` は、どの値を設定した場合も dataset をマウントしない。
+- `zfs set canmount=off` は、マウントしている dataset をアンマウントする。
+- `restore` は `zfs recv` に `-u` を付けていない（`Zfs.scala` の `recv`）。そのため、`restore` が受信した dataset を、`zfs recv` がマウントする。
 
 ## 試験用の VM
 
-- 置き場所: `~/.cache/z3s-zfsvm`（Ubuntu 24.04 の cloud image、差分ディスク `disk.qcow2`、cloud-init の seed、この VM 専用の SSH 鍵）。
-- 接続: `~/.cache/z3s-zfsvm/vmssh <command>`（`127.0.0.1:2222` に、ユーザー `probe` で入る）。
-- 起動（止まっている場合）: `~/.cache/z3s-zfsvm` で次を実行する。
+試験用の VM の使い方を次に示す。
+
+- VM のファイルは `~/.cache/z3s-zfsvm` にある。このディレクトリには、Ubuntu 24.04 の cloud image、差分ディスク `disk.qcow2`、cloud-init の seed 及びこの VM 専用の SSH 鍵がある。
+- VM には `~/.cache/z3s-zfsvm/vmssh <command>` で接続する。このスクリプトは、ユーザー `probe` で `127.0.0.1:2222` に接続する。
+- VM が止まっている場合は、`~/.cache/z3s-zfsvm` で次のコマンドを実行して起動する。
 
   ```
   nix shell nixpkgs#qemu -c qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
@@ -150,4 +314,4 @@ VM（Ubuntu 24.04、OpenZFS 2.2.2）で、ファイルを使った使い捨て�
     -display none -serial file:serial.log -pidfile qemu.pid -daemonize
   ```
 
-- 試験では、`cachefile=none` と altroot（`-R`）を付けたファイルのプールを作り、終わったら名前と vdev のファイルの両方を確かめてから `zpool destroy` する。
+- 試験では、`cachefile=none` 及び altroot（`-R`）を付けて、ファイルを vdev にしたプールを作る。試験が終わったら、プールの名前及び vdev のファイルの両方を確かめてから `zpool destroy` を実行する。
