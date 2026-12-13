@@ -1,6 +1,6 @@
 # 仕様: `z3s props show` / `z3s props plan` / `z3s props apply`
 
-状態: 2026-12-14 の時点で、この仕様はまだ実装されていない。
+状態: 2026-12-14 の時点で、z3s はこの仕様を実装している。
 
 この文書は、*バックアップ*のヘッダに記録したプロパティを表示し、*復元先 dataset* 及び*復元先スナップショット*のプロパティと比較し、それらに設定する機能の仕様を定める。
 
@@ -67,14 +67,14 @@ z3s props apply <SNAPSHOT> --bucket B --dataset D [--target T] [--json] [--state
 `props show` は、指定したスナップショットの*バックアップ*1つについて、ヘッダの `zfsVersion`、`properties` 及び `snapshotProperties` を表示する。`props show` は、*バックアップチェーン*のほかの*バックアップ*を表示しない。
 
 - `props show` は、*記録値*と*現在値*を比較しない。この比較は `props plan` が行う。
-- `props show` は、既定では人が読むための表を出力する。`--json` を指定した場合、`props show` はヘッダの3つのキーをそのまま JSON で出力する。この扱いは `status --json` と同じである。
+- `props show` は、既定では人が読むための表を出力する。`--json` を指定した場合、`props show` はヘッダの3つのキーをそのまま JSON で出力する。この扱いは `status --json` と同じである。ヘッダがキーを含まない場合、`props show` はそのキーの値を `null` とする。
 - `--recursive` を指定した場合の動作は、「`--recursive`」の節で定める。
 
 ## `props plan` 及び `props apply`
 
 `props plan` は、*記録値*と*現在値*を比較し、`props apply` が行う変更を出力する。
 
-`props apply` は、`props plan` と同じ比較を行ったうえで、`zfs set` で*記録値*を*復元先 dataset* 及び*復元先スナップショット*に設定する。`props show`、`props plan` 及び `props apply` のうち、*復元先 dataset* 及び*復元先スナップショット*を変更するのは `props apply` のみである。
+`props apply` は、`props plan` と同じ比較を行ったうえで、`zfs set` で*記録値*を*復元先 dataset* 及び*復元先スナップショット*に設定する。`--dry-run` を指定した場合、`props apply` は `props plan` と同じ動作をする。`props show`、`props plan` 及び `props apply` のうち、*復元先 dataset* 及び*復元先スナップショット*を変更するのは `props apply` のみである。
 
 `props apply` は、効果が dataset の内部に限られるプロパティのみを設定する。この方針を README にも記載する。
 

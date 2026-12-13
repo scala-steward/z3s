@@ -76,7 +76,39 @@ final class FakeZfs(
     zfsVersion.get.flatMap(_.liftTo[IO](new Exception("injected zfs version failure")))
 
   def properties(name: String): IO[Map[String, PropertyValue]] =
-    props.get.map(_.getOrElse(name, Map.empty))
+    props.get.map(_.getOrElse(name, Map.empty).filter((_, v) => Set("local", "received")(v.source)))
+
+  /** zfs setを失敗させるプロパティと、そのエラー */
+  val failingSetProps: Ref[IO, Map[String, String]] = Ref.unsafe(Map.empty)
+  /** zfs get allを失敗させるdatasetかスナップショット */
+  val failingGets: Ref[IO, Set[String]] = Ref.unsafe(Set.empty)
+  /** zfs setを呼んだ(名前, プロパティ, 値)の組 */
+  val sets: Ref[IO, List[(String, String, String)]] = Ref.unsafe(Nil)
+
+  private def exists(name: String): IO[Boolean] = datasets.get.map(m =>
+    m.contains(name) || m.values.flatten.exists(_.name == name)
+  )
+
+  def allProperties(name: String): IO[Map[String, PropertyValue]] = (failingGets.get, exists(
+    name
+  )).flatMapN: (failing, ok) =>
+    if failing.contains(name) || !ok then
+      IO.raiseError(Z3SError.Runtime(s"cannot open '$name': dataset does not exist"))
+    else props.get.map(_.getOrElse(name, Map.empty))
+
+  def setProperty(name: String, property: String, value: String): IO[Either[String, Unit]] =
+    failingSetProps.get.map(_.get(property)).flatMap:
+      case Some(e) => IO.pure(Left(e))
+      case None    =>
+        sets.update(_ :+ (name, property, value)) *>
+          props
+            .update(m =>
+              m.updated(
+                name,
+                m.getOrElse(name, Map.empty).updated(property, PropertyValue(value, "local")),
+              )
+            )
+            .as(Right(()))
 
   def recv(target: String, force: Boolean, input: Stream[IO, Byte]): IO[Unit] =
     failingRecvs.get.flatMap { failing =>

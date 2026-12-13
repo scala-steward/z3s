@@ -4,7 +4,7 @@ import cats.data.{ NonEmptyList, Validated, ValidatedNel }
 import cats.effect.{ ExitCode, IO, IOApp }
 import cats.syntax.all.*
 import com.monovore.decline.*
-import dev.capslock.z3s.ops.{ BackupOptions, Ops, RestoreOptions, VerifyOptions }
+import dev.capslock.z3s.ops.{ BackupOptions, Ops, PropsMode, PropsOptions, PropsOutput, RestoreOptions, VerifyOptions }
 import java.net.URI
 import java.nio.file.{ Files, Path }
 import dev.capslock.z3s.age.{ X25519Identity, X25519Recipient }
@@ -25,6 +25,7 @@ enum Cmd:
   case Status(refresh: Boolean, json: Boolean, recursive: Boolean)
   case Reindex
   case Verify(opts: VerifyOptions)
+  case Props(mode: PropsMode, opts: PropsOptions)
 
 
 object Cli:
@@ -100,12 +101,7 @@ object Cli:
       Opts.options[String]("recipient", "age recipient (age1...). Can be repeated.").orEmpty,
       Opts.option[String]("storage-class", "S3 storage class.").orNone,
       Opts.flag("no-resume", "Discard an interrupted upload and start over.").orFalse,
-      withEnv[Path](
-        "state-dir",
-        "Z3S_STATE_DIR",
-        s"Where to keep resume state (default $defaultStateDir).",
-      )
-        .withDefault(defaultStateDir),
+      stateDirOpt("Where to keep resume state"),
       recursiveFlag
     ).tupled.mapValidated:
       case (full, snapshot, raw, compress, encrypt, recipients, storageClass, noResume, stateDir, recursive) =>
@@ -114,6 +110,13 @@ object Cli:
             BackupOptions(full, snapshot, mode, storageClass, noResume, Some(stateDir), recursive)
           )
         )
+
+  private def stateDirOpt(what: String): Opts[Path] = withEnv[Path](
+    "state-dir",
+    "Z3S_STATE_DIR",
+    s"$what (default $defaultStateDir).",
+  )
+    .withDefault(defaultStateDir)
 
   private def recursiveFlag: Opts[Boolean] =
     Opts.flag(
@@ -159,6 +162,46 @@ object Cli:
       recursiveFlag
     ).mapN((snapshot, recursive) => Cmd.Verify(VerifyOptions(snapshot, recursive)))
 
+  private def propsCmd(mode: PropsMode): Opts[Cmd] =
+    val snapshot = Opts.argument[String]("SNAPSHOT")
+    val json = Opts.flag("json", "Print JSON (JSON Lines for plan and apply).").orFalse
+    val refresh = Opts.flag("refresh", "Run reindex first.").orFalse
+    val target =
+      Opts.option[String]("target", "Dataset to compare with. Defaults to --dataset.").orNone
+    val include = Opts
+      .options[String]("include", "Set this property even if excluded by default. Can be repeated.")
+      .orEmpty
+    val exclude =
+      Opts.options[String]("exclude", "Do not set this property. Can be repeated.").orEmpty
+    val stateDir: Opts[Option[Path]] =
+      mode match
+        case PropsMode.Apply => stateDirOpt("Where to write the log file").map(Some(_))
+        case _               => Opts(None)
+    mode match
+      case PropsMode.Show =>
+        (snapshot, json, refresh, recursiveFlag).mapN((s, j, r, rec) =>
+          Cmd.Props(
+            mode,
+            PropsOptions(
+              s,
+              json = j,
+              refresh = r,
+              recursive = rec,
+            ),
+          )
+        )
+      case _ =>
+        (snapshot, target, json, include, exclude, refresh, recursiveFlag, stateDir).tupled
+          .mapValidated: (s, t, j, inc, exc, r, rec, dir) =>
+            val both = inc.toSet.intersect(exc.toSet)
+            Validated.condNel(
+              both.isEmpty,
+              Cmd.Props(mode, PropsOptions(s, t, j, inc.toSet, exc.toSet, r, rec, dir)),
+              s"--include and --exclude both name: ${both.toList.sorted.mkString(", ")}",
+            )
+    end match
+  end propsCmd
+
   private def sub(name: String, help: String, opts: Opts[Cmd]): Opts[(Common, Connection, Cmd)] =
     Opts.subcommand(name, help)((common, connection, opts).tupled)
 
@@ -171,6 +214,21 @@ object Cli:
       .orElse(sub("status", "Show backups recorded in the index.", status))
       .orElse(sub("reindex", "Rebuild the index from object headers.", Opts(Cmd.Reindex)))
       .orElse(sub("verify", "Check backups against the ETags on S3.", verify))
+      .orElse(
+        Opts.subcommand("props", "Show, compare and set the properties recorded in backups.")(
+          sub("show", "Show the properties recorded in a backup.", propsCmd(PropsMode.Show))
+            .orElse(
+              sub(
+                "plan",
+                "Compare the recorded properties with the target.",
+                propsCmd(PropsMode.Plan),
+              )
+            )
+            .orElse(
+              sub("apply", "Set the recorded properties on the target.", propsCmd(PropsMode.Apply))
+            )
+        )
+      )
   )
 end Cli
 
@@ -197,7 +255,8 @@ object Main extends IOApp:
           case Cmd.Reindex                          => ops.reindex.flatMap(i =>
             IO.println(s"indexed ${i.entries.size} object(s)")
           )
-          case Cmd.Verify(opts) => ops.verify(opts)
+          case Cmd.Verify(opts)      => ops.verify(opts)
+          case Cmd.Props(mode, opts) => ops.props(mode, opts, PropsOutput.std(opts.json))
 
   def run(args: List[String]): IO[ExitCode] =
     Cli.command.parse(args, sys.env) match

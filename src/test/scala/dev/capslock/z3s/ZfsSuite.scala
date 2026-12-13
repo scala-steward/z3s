@@ -43,6 +43,31 @@ class ZfsSuite extends IOSpec:
     // 改行より前だけを値として記録すると、ヘッダの値が実際と違ってしまうため、パースをエラーにする
     ZfsCommands.parseProperties("user:note\tline1\nline2\tlocal\n").isLeft should ===(true)
 
+  test("zfs get all output is parsed with any source"):
+    ZfsCommands.parseAllProperties(
+      "type\tfilesystem\t-\ncompression\tlz4\tinherited from pool/a\nuser:n\ta\tb\tlocal\natime\ton\tdefault\n"
+    ) should ===(
+      Right(
+        Map(
+          "type" -> PropertyValue("filesystem", "-"),
+          "compression" -> PropertyValue("lz4", "inherited from pool/a"),
+          "user:n" -> PropertyValue("a\tb", "local"),
+          "atime" -> PropertyValue("on", "default"),
+        )
+      )
+    )
+    ZfsCommands.parseAllProperties("broken line\n").isLeft should ===(true)
+
+  test("zfs set failure returns its standard error"):
+    script("echo \"cannot set property for 'p': invalid property 'x'\" >&2; exit 255")
+      .use(p => ProcessZfs(p.toString).setProperty("p", "x", "1"))
+      .map(_ should ===(Left("cannot set property for 'p': invalid property 'x'")))
+
+  test("zfs set passes property=value"):
+    script("""[ "$1 $2 $3" = "set a=b c pool/r" ] || exit 1""")
+      .use(p => ProcessZfs(p.toString).setProperty("pool/r", "a", "b c"))
+      .map(_ should ===(Right(())))
+
   for (name, body) <- List(
     "after reading the stream" -> "cat >/dev/null; exit 1",
     "without reading" -> "exit 1",
