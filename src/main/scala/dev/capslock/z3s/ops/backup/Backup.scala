@@ -144,7 +144,17 @@ private[ops] final class Backup(ctx: OpsContext):
         ).as(None)
       }
       properties <- zfs.properties(common.dataset)
+      _ <- keylocationWarning(properties)
     yield (zfsVersion = version, properties = properties)
+
+  /** keylocationは既定の除外対象プロパティであり、props applyが設定しないため、復元後に利用者が設定する必要があることを知らせる */
+  private def keylocationWarning(properties: Map[String, PropertyValue]): IO[Unit] = properties.get(
+    "keylocation"
+  ).filter(_.value != "prompt").traverse_ : k =>
+    err(
+      s"warning: ${common.dataset} has keylocation=${k.value}; z3s does not restore it.\n" +
+        "         After restoring, set keylocation on the target and load the key."
+    )
 
   private def sendOne(
       step: SendStep,

@@ -23,6 +23,10 @@ trait Zfs:
   def version: IO[ZfsVersion]
   /** datasetかスナップショットの、sourceがlocalかreceivedのプロパティ。親から継承したものと読み取り専用のものは含まない */
   def properties(name: String): IO[Map[String, PropertyValue]]
+  /** datasetかスナップショットの、sourceを問わないすべてのプロパティ。sourceは`zfs get`が出力したままの文字列 */
+  def allProperties(name: String): IO[Map[String, PropertyValue]]
+  /** `zfs set`を実行する。失敗した場合は`zfs set`の標準エラー出力をLeftで返す */
+  def setProperty(name: String, property: String, value: String): IO[Either[String, Unit]]
 
 
 object ZfsCommands:
@@ -58,6 +62,12 @@ object ZfsCommands:
   def properties(name: String): List[String] =
     List("get", "-H", "-p", "-o", "property,value,source", "-s", "local,received", "all", name)
 
+  def allProperties(name: String): List[String] =
+    List("get", "-H", "-p", "-o", "property,value,source", "all", name)
+
+  def setProperty(name: String, property: String, value: String): List[String] =
+    List("set", s"$property=$value", name)
+
   /** 1行目がuserland、`zfs-kmod-`で始まる行がkernel moduleのバージョン */
   def parseVersion(out: String): Either[String, ZfsVersion] =
     val lines = out.linesIterator.map(_.trim).filter(_.nonEmpty).toList
@@ -74,6 +84,18 @@ object ZfsCommands:
       .traverse: line =>
         line.split("\t", -1).toList match
           case name :: rest if rest.size >= 2 && Set("local", "received").contains(rest.last) =>
+            Right(name -> PropertyValue(rest.init.mkString("\t"), rest.last))
+          case _ => Left(s"cannot parse zfs get output: $line")
+      .map(_.toMap)
+
+  /** parsePropertiesと同じく、先頭を名前、末尾をsourceとし、その間を値とする。sourceは`-`、`default`、`inherited from ...`なども受け付ける */
+  def parseAllProperties(out: String): Either[String, Map[String, PropertyValue]] =
+    out.linesIterator
+      .filter(_.nonEmpty)
+      .toList
+      .traverse: line =>
+        line.split("\t", -1).toList match
+          case name :: rest if rest.size >= 2 && name.nonEmpty && rest.last.nonEmpty =>
             Right(name -> PropertyValue(rest.init.mkString("\t"), rest.last))
           case _ => Left(s"cannot parse zfs get output: $line")
       .map(_.toMap)
@@ -179,6 +201,22 @@ final class ProcessZfs(command: String = "zfs") extends Zfs:
     run(args).flatMap:
       case (0, out, _) => ZfsCommands.parseProperties(out).leftMap(Z3SError.Runtime(_)).liftTo[IO]
       case (code, _, err) => IO.raiseError(failed(args, code, err))
+
+  def allProperties(name: String): IO[Map[String, PropertyValue]] =
+    val args = ZfsCommands.allProperties(name)
+    run(args).flatMap:
+      case (0, out, _) => ZfsCommands
+        .parseAllProperties(out)
+        .leftMap(Z3SError.Runtime(_))
+        .liftTo[IO]
+      case (code, _, err) => IO.raiseError(failed(args, code, err))
+
+  def setProperty(name: String, property: String, value: String): IO[Either[String, Unit]] = run(
+    ZfsCommands.setProperty(name, property, value)
+  ).map:
+    case (0, _, _)      => Right(())
+    case (code, _, err) =>
+      Left(if err.trim.nonEmpty then err.trim else s"zfs set exited with $code")
 
   def send(snapshot: String, parent: Option[String], raw: Boolean): Stream[IO, Byte] =
     val args = ZfsCommands.send(snapshot, parent, raw)
