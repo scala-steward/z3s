@@ -14,7 +14,7 @@ Java 21 以降と sbt 2 が必要です。
 
 ```
 sbt assembly
-java -jar target/out/jvm/scala-3.10.0/z3s/z3s.jar --help
+java -jar target/out/jvm/scala-3.10.1/z3s/z3s.jar --help
 ```
 
 Java 24 以降では Scala ランタイムが `sun.misc.Unsafe` を使うことについての警告が出ます。動作には影響しません。
@@ -56,6 +56,11 @@ z3s restore daily-2026-10-23 --bucket my-backups --dataset tank/data --target ta
 z3s status --bucket my-backups --dataset tank/data [--refresh] [--json]
 z3s reindex --bucket my-backups --dataset tank/data
 z3s verify --bucket my-backups --dataset tank/data [--snapshot NAME]
+
+# バックアップのヘッダに記録したプロパティを表示、比較、設定する
+z3s props show daily-2026-10-23 --bucket my-backups --dataset tank/data
+z3s props plan daily-2026-10-23 --bucket my-backups --dataset tank/data --target tank/restored
+z3s props apply daily-2026-10-23 --bucket my-backups --dataset tank/data --target tank/restored
 ```
 
 - `backup` で `--snapshot` を省略すると、`--snapshot-prefix` に一致する最新のローカルスナップショットを送ります。incremental では、ローカルのスナップショットを createtxg の順に遡り、S3 上に同じ guid で存在する最新のものを起点にして、そこから対象までの各ペアを個別のオブジェクトとして送ります。
@@ -68,6 +73,21 @@ z3s verify --bucket my-backups --dataset tank/data [--snapshot NAME]
 進捗は標準エラー出力に表示します。`backup` は、`zfs send` が出力したバイト数を `zfs send -nvP` の見積もりに対する割合で表示します。圧縮と暗号化の前のバイト数です。`restore` は、S3 からダウンロードしたバイト数をオブジェクトサイズに対する割合で表示します。`bar` は 1 行を書き換え、`log` は 10% 進むごとか 60 秒ごとに 1 行を出します。`auto` は、コンソールが端末なら `bar`、そうでなければ `log` を使います。実際のサイズが見積もりを超えた場合、割合は 99.9% で止まり、最後の行に実際のサイズを表示します。
 
 終了コードは 0 (成功)、1 (実行時エラー)、2 (引数エラー)、3 (健全性チェックによる中断) です。
+
+## プロパティの復元
+
+`restore` は、ヘッダに記録した dataset とスナップショットのプロパティを設定しません。復元した後に、次の `props` のサブコマンドを使います。
+
+- `props show SNAPSHOT` は、そのスナップショットのバックアップの `zfsVersion`、`properties` 及び `snapshotProperties` を表示します。`--json` を付けると JSON オブジェクトで出力し、ヘッダにないキーの値を `null` とします。
+- `props plan SNAPSHOT` は、記録した値を復元先 dataset (`--target`。既定は `--dataset`) とそのスナップショットの現在の値と比較し、`props apply` が行う変更を表示します。復元先 dataset は、指定したスナップショットのバックアップの `properties` と比較します。復元先の各スナップショットは、復元に必要なバックアップのうち、同じ名前のスナップショットのバックアップの `snapshotProperties` と比較します。値は文字列として比較し、source は比較しません。
+- `props apply SNAPSHOT` は、同じ比較を行い、値が異なる各プロパティについて `zfs set` を実行します。`--dry-run` を付けると、`props plan` と同じ動作をします。
+- 出力の 1 行は 1 つのプロパティの結果を表します。結果は、`set` (値が異なるので設定する)、`same` (値が等しい)、`exclude` (除外対象なので設定しない)、`failed` (`zfs set` が失敗した。`set` の行の後に出力する) のいずれかです。`--json` を付けると JSON Lines で出力します。フィールドは `action`、`dataset`、`property`、`old` (現在の `value` と `source`。ローカルの OpenZFS が実装していないプロパティでは省略)、`recorded`、`backup` (`key` と `createdAt`)、`error` (`failed` の行のみ) です。警告とエラーは標準エラー出力に表示します。
+- `props apply` は、効果が dataset の内部に限られるプロパティのみを設定します。送信元のマシンの環境を指すプロパティと、効果が dataset の外に及ぶプロパティは、既定で除外します。該当するのは `mountpoint`、`sharenfs`、`sharesmb`、`keylocation`、`zoned`、`context`、`fscontext`、`defcontext`、`rootcontext`、`reservation`、`refreservation`、`canmount` です。`--exclude PROP` は除外するプロパティを追加し、`--include PROP` は既定で除外するプロパティも設定の対象にします。どちらも繰り返し指定できますが、同じプロパティを両方に指定すると引数エラーになります。ユーザープロパティは設定します。
+- `props apply` は、すべての行を JSON Lines で `<state-dir>/props-apply/<UTC の開始時刻>-<ランダムな 5 文字>.jsonl` にも出力し、そのパスを標準エラー出力に表示します。状態ディレクトリは `backup` と同じ方法で決めます。`set` の行は `zfs set` を実行する前に出力するので、`old` を使って変更を元に戻せます。`old.source` が `local` なら `zfs set prop=VALUE`、`default` か親からの継承なら `zfs inherit prop`、`received` なら `zfs inherit -S prop` を実行します。
+- ある `zfs set` が失敗しても残りのプロパティの処理を続け、最後に失敗したプロパティを一覧にして 1 で終了します。プロパティを読めない復元先 dataset やスナップショットがある場合は、エラーを表示して残りの処理を続け、1 で終了します。復元先にスナップショットがない場合と、プロパティを記録していない古いバックアップの場合は、警告を出し、該当するプロパティを設定しません。
+- `--recursive` は、`restore --recursive` と同じ範囲の dataset を親から順に処理します。親に設定した値を子が継承できるようにするためです。ある dataset が失敗しても、その子孫の処理を続けます。
+- `--dataset` より上の dataset から継承した値は記録していないので、復元先 dataset は自身の親から値を継承します。`refreservation` は既定で除外するので、`--include refreservation` を付けない限り、復元した zvol は sparse のままです。
+- バックアップする dataset の `keylocation` が `prompt` 以外の場合、`backup` は警告を表示します。`props apply` が既定では `keylocation` を設定しないためです。復元した後に、復元先で `keylocation` を設定し、鍵を読み込んでください。
 
 ## バックアップの検証
 
@@ -116,7 +136,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket my-backups --lifecycle-con
 - payload は、raw では `zfs send -w` の出力そのまま、plain では `zfs send` の出力を圧縮したものです。`zfs send -p` は使わないので、dataset のプロパティはストリームに含めず、ヘッダに記録します。age で暗号化する場合は「ヘッダの SHA-256 (32 バイト) + 圧縮済みストリーム」を age 形式で暗号化します。復元時にはこの 32 バイトを平文ヘッダと照合します。
 - zstd で圧縮する場合は、展開後の内容のチェックサム (XXH64) をフレームに付け、復元時に照合します。チェックサムの付いていないオブジェクトも復元できます。
 - ヘッダは文字列キーの CBOR map で、未知のキーは無視してデコードします。`partSize` は multipart upload のパートの大きさです。このキーを追加する前にアップロードしたオブジェクトのヘッダにはありません。
-- ヘッダの `zfsVersion` は送信したホストの `zfs version` の出力で、`userland` と `kernel` (kernel module が読み込まれていなければなし) を持ちます。`zfs version` が失敗した場合は警告を出し、記録せずに送ります。`properties` は送信時の dataset のプロパティのうち source が local か received のもの (親から継承したものと読み取り専用のものは含みません) で、プロパティ名から `value` と `source` への map です。`snapshotProperties` は送るスナップショットの同じ範囲のプロパティで、形も同じです。スナップショットで設定できるのは実質的にユーザープロパティだけなので、多くの場合はユーザープロパティだけが入ります。どちらのプロパティも、スナップショットを作った時点ではなく、送信した時点の値です。これらのキーは、これらのキーを追加する前にアップロードしたオブジェクトのヘッダにはありません。プロパティはストリームに含めないので、`restore` は受信した dataset やスナップショットに設定しません。
+- ヘッダの `zfsVersion` は送信したホストの `zfs version` の出力で、`userland` と `kernel` (kernel module が読み込まれていなければなし) を持ちます。`zfs version` が失敗した場合は警告を出し、記録せずに送ります。`properties` は送信時の dataset のプロパティのうち source が local か received のもの (親から継承したものと読み取り専用のものは含みません) で、プロパティ名から `value` と `source` への map です。`snapshotProperties` は送るスナップショットの同じ範囲のプロパティで、形も同じです。スナップショットで設定できるのは実質的にユーザープロパティだけなので、多くの場合はユーザープロパティだけが入ります。どちらのプロパティも、スナップショットを作った時点ではなく、送信した時点の値です。これらのキーは、これらのキーを追加する前にアップロードしたオブジェクトのヘッダにはありません。プロパティはストリームに含めないので、`restore` は受信した dataset やスナップショットに設定しません。設定には `props apply` を使います ([プロパティの復元](#プロパティの復元) を参照)。
 - **ヘッダは暗号化しません。** age で暗号化する場合も、プロパティの値 (mountpoint やユーザープロパティなど) は平文で S3 に置かれ、インデックスにも入ります。秘密をプロパティに入れている dataset では注意してください。
 - ヘッダが 65,536 バイトを超える場合は、アップロードを始める前にバックアップを中止します。大きな値のユーザープロパティが多いと超えることがあります。
 - 各パートの MD5 を `{prefix}{dataset}/.z3s-parts/{snapshot}.cbor` に保存します。中身は CBOR map で、`schemaVersion` (1)、`partSize`、`size` (オブジェクトの大きさ)、`md5` (パートの順に並べた 16 バイトのバイト列の配列) を持ちます。Amazon S3、MinIO、さくらのオブジェクトストレージは、multipart のオブジェクトの ETag を「各パートの MD5 をつなげたものの MD5-パート数」として計算するので、この一覧を ETag と照合できます。Amazon S3 で SSE-KMS や SSE-C により暗号化したオブジェクトは、この計算になりません。一覧の保存に失敗した場合は警告を出し、バックアップは成功として扱います。バックアップのオブジェクトを削除するときは、一覧も削除してください。

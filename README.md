@@ -14,7 +14,7 @@ Requires Java 21 or later and sbt 2.
 
 ```
 sbt assembly
-java -jar target/out/jvm/scala-3.10.0/z3s/z3s.jar --help
+java -jar target/out/jvm/scala-3.10.1/z3s/z3s.jar --help
 ```
 
 On Java 24 and later, the JVM prints a warning about the Scala runtime calling `sun.misc.Unsafe`. It does not affect behavior.
